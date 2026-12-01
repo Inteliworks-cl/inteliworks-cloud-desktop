@@ -17,6 +17,10 @@ on:
         type: choice
         options: [todas, mac]
         default: todas
+      commit_esperado:
+        description: "Solo pruebas: sha upstream esperado (40 hex). Vacío = usa UPSTREAM_COMMIT. Un valor que no calce da ALTO (negativo). Prohibido en tags."
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -53,10 +57,24 @@ jobs:
 
       - name: Descargar upstream y aplicar marca
         shell: pwsh
+        env:
+          COMMIT_ESPERADO: ${{ inputs.commit_esperado }}
         run: |
           New-Item -ItemType Directory -Force -Path $env:IW | Out-Null
           git -c advice.detachedHead=false clone -q --depth 1 --branch $env:UPSTREAM_TAG https://github.com/nextcloud/desktop.git "$env:IW\src"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # (a) Verificar el commit upstream clonado contra UPSTREAM_COMMIT (sha de 40 hex). ALTO si no calza.
+          $esperado = ((Get-Content brand\UPSTREAM_COMMIT -Raw) -replace '\s','')
+          if ($esperado -notmatch '^[0-9a-f]{40}$') { throw "ALTO: UPSTREAM_COMMIT no es un sha de 40 hex" }
+          $head = (& git -C "$env:IW\src" rev-parse HEAD).Trim()
+          "upstream HEAD clonado=$head | UPSTREAM_COMMIT=$esperado"
+          if ($head -ne $esperado) { throw "ALTO: el commit upstream clonado ($head) no coincide con UPSTREAM_COMMIT ($esperado)" }
+          # Chequeo ADITIVO del input de prueba (nunca reemplaza el pin; prohibido en tags).
+          if ($env:COMMIT_ESPERADO) {
+            if ($env:GITHUB_REF -like 'refs/tags/v*') { throw "ALTO: commit_esperado no se permite en refs/tags/v*" }
+            if ($env:COMMIT_ESPERADO -notmatch '^[0-9a-f]{40}$') { throw "ALTO: commit_esperado invalido (40 hex)" }
+            if ($head -ne $env:COMMIT_ESPERADO) { throw "ALTO (negativo): HEAD ($head) != commit_esperado ($($env:COMMIT_ESPERADO))" }
+          }
           python brand\scripts\apply_branding.py source "$env:IW\src"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item "$env:IW\src\craftmaster.ini" $env:CRAFT_MASTER_CONFIG
@@ -70,6 +88,11 @@ jobs:
         run: |
           $wix = "$env:IW\wix"
           Invoke-WebRequest -Uri https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip -OutFile "$env:IW\wix.zip"
+          # Verificar el zip de WiX por SHA256 (ALTO si no calza). Hash verificado desde condor por 2 rutas (release URL + API octet-stream), 1-dic-2026.
+          $wixSha = "6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31"
+          $got = (Get-FileHash "$env:IW\wix.zip" -Algorithm SHA256).Hash.ToLower()
+          "wix314-binaries.zip sha256=$got (esperado $wixSha)"
+          if ($got -ne $wixSha) { throw "ALTO: el sha256 de wix314-binaries.zip no coincide" }
           Expand-Archive "$env:IW\wix.zip" -DestinationPath "$wix\bin"
           # NCMsiHelper compila contra el SDK de WiX ($WIX/SDK/VS2017)
           New-Item -ItemType Directory -Force -Path "$wix\SDK" | Out-Null
@@ -110,13 +133,21 @@ jobs:
             C:\iw\craftmaster.ini
             C:\iw\craft-clone
             C:\iw\windows-msvc2022_64-cl
-          key: win-craft-v1-${{ env.CRAFT_TARGET }}-py${{ env.PYTHON_VERSION }}-${{ steps.craft-revisions.outputs.key }}
+          key: win-craft-v2-${{ env.CRAFT_TARGET }}-py${{ env.PYTHON_VERSION }}-${{ steps.craft-revisions.outputs.key }}
 
       - name: Instalar Craft + dependencias del cliente
         if: steps.craft-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          & cmd /C "git clone -q --depth=1 https://github.com/KDE/craftmaster.git $env:CRAFT_MASTER_LOCATION 2>&1"
+          # (b) craftmaster fijado a un commit de 40 hex (no rama). sha de ls-remote master, 1-dic-2026.
+          $CM_REV = "8a19d8fcab223b8b27126d98a46ed824b5948665"
+          & cmd /C "git clone -q https://github.com/KDE/craftmaster.git $env:CRAFT_MASTER_LOCATION 2>&1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C $env:CRAFT_MASTER_LOCATION checkout -q $CM_REV
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cmHead = (& git -C $env:CRAFT_MASTER_LOCATION rev-parse HEAD).Trim()
+          "craftmaster fijado=$cmHead (esperado $CM_REV)"
+          if ($cmHead -ne $CM_REV) { throw "ALTO: craftmaster ($cmHead) != $CM_REV" }
           function craft() {
               python "$env:CRAFT_MASTER_LOCATION\CraftMaster.py" --config $env:CRAFT_MASTER_CONFIG --target $env:CRAFT_TARGET -c $args
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -135,7 +166,7 @@ jobs:
             C:\iw\craftmaster.ini
             C:\iw\craft-clone
             C:\iw\windows-msvc2022_64-cl
-          key: win-craft-v1-${{ env.CRAFT_TARGET }}-py${{ env.PYTHON_VERSION }}-${{ steps.craft-revisions.outputs.key }}
+          key: win-craft-v2-${{ env.CRAFT_TARGET }}-py${{ env.PYTHON_VERSION }}-${{ steps.craft-revisions.outputs.key }}
 
       - name: Aplicar marca al blueprint de Craft
         shell: pwsh
@@ -233,16 +264,35 @@ jobs:
           path: brand
 
       - name: Versiones
+        env:
+          IW_INPUT_VERSION: ${{ inputs.version }}
         run: |
           UPSTREAM_TAG=$(tr -d '\r\n ' < brand/UPSTREAM_VERSION)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then IW_VERSION="${GITHUB_REF_NAME#v}"; else IW_VERSION="${UPSTREAM_TAG#v}-dev.${GITHUB_RUN_NUMBER}"; fi
-          if [ -n "${{ inputs.version }}" ]; then IW_VERSION="${{ inputs.version }}"; fi
+          if [ -n "$IW_INPUT_VERSION" ]; then
+            echo "$IW_INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "ALTO: version invalida ($IW_INPUT_VERSION)"; exit 1; }
+            IW_VERSION="$IW_INPUT_VERSION"
+          fi
           echo "UPSTREAM_TAG=$UPSTREAM_TAG" >> "$GITHUB_ENV"
           echo "IW_VERSION=$IW_VERSION" >> "$GITHUB_ENV"
 
       - name: Descargar upstream y aplicar marca
+        env:
+          COMMIT_ESPERADO: ${{ inputs.commit_esperado }}
         run: |
           git -c advice.detachedHead=false clone -q --depth 1 --branch "$UPSTREAM_TAG" https://github.com/nextcloud/desktop.git src
+          # (a) Verificar el commit upstream clonado contra UPSTREAM_COMMIT (40 hex). ALTO si no calza.
+          ESP="$(tr -d '[:space:]' < brand/UPSTREAM_COMMIT)"
+          echo "$ESP" | grep -Eq '^[0-9a-f]{40}$' || { echo "ALTO: UPSTREAM_COMMIT no es un sha de 40 hex"; exit 1; }
+          HEAD_UP="$(git -C src rev-parse HEAD)"
+          echo "upstream HEAD clonado=$HEAD_UP | UPSTREAM_COMMIT=$ESP"
+          [ "$HEAD_UP" = "$ESP" ] || { echo "ALTO: el commit upstream clonado ($HEAD_UP) no coincide con UPSTREAM_COMMIT ($ESP)"; exit 1; }
+          # Chequeo ADITIVO del input de prueba (nunca reemplaza el pin; prohibido en tags).
+          if [ -n "${COMMIT_ESPERADO:-}" ]; then
+            case "$GITHUB_REF" in refs/tags/v*) echo "ALTO: commit_esperado no se permite en refs/tags/v*"; exit 1;; esac
+            echo "$COMMIT_ESPERADO" | grep -Eq '^[0-9a-f]{40}$' || { echo "ALTO: commit_esperado invalido (40 hex)"; exit 1; }
+            [ "$HEAD_UP" = "$COMMIT_ESPERADO" ] || { echo "ALTO (negativo): HEAD ($HEAD_UP) != commit_esperado ($COMMIT_ESPERADO)"; exit 1; }
+          fi
           python3 brand/scripts/apply_branding.py source src
           echo "KDE_REF=$(sed -n 's/^craft\/craft-blueprints-kde.revision *= *//p' src/craftmaster.ini)" >> "$GITHUB_ENV"
           echo "NC_REF=$(sed -n 's/^craft\/craft-blueprints-nextcloud.revision *= *//p' src/craftmaster.ini)" >> "$GITHUB_ENV"
@@ -319,17 +369,31 @@ jobs:
           key: mac-craft-v2-${{ matrix.arch }}-${{ hashFiles('src/craftmaster.ini') }}
 
       - name: Firma ad-hoc y .dmg
+        env:
+          ARCH: ${{ matrix.arch }}
+          SUFIJO: ${{ matrix.sufijo }}
         run: |
           APP="macproduct/$APP_NAME.app"
           test -d "$APP"
           if [ -z "${SIGN_ID:-}" ]; then codesign --force --deep --sign - "$APP"; fi
           codesign --verify --deep --strict "$APP"
-          lipo -archs "$APP/Contents/MacOS/$APP_NAME" || file "$APP/Contents/MacOS/"*
-          /usr/libexec/PlistBuddy -c "Print :CFBundleName" -c "Print :CFBundleIdentifier" -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist"
+          # (c) self-verify de marca/arquitectura, ALTO real si no calza.
+          ARCHS="$(lipo -archs "$APP/Contents/MacOS/$APP_NAME")"
+          BNAME="$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$APP/Contents/Info.plist")"
+          BID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist")"
+          SHORTVER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")"
+          UPVER="${UPSTREAM_TAG#v}"
+          echo "arch=$ARCHS (esperado $ARCH) | CFBundleName=$BNAME | CFBundleIdentifier=$BID | CFBundleShortVersionString=$SHORTVER (esperado $UPVER)"
+          [ "$ARCHS" = "$ARCH" ] || { echo "ALTO: arch $ARCHS != $ARCH"; exit 1; }
+          [ "$BNAME" = "$APP_NAME" ] || { echo "ALTO: CFBundleName $BNAME != $APP_NAME"; exit 1; }
+          [ "$BID" = "cl.inteliworks.cloud" ] || { echo "ALTO: CFBundleIdentifier $BID != cl.inteliworks.cloud"; exit 1; }
+          [ "$SHORTVER" = "$UPVER" ] || { echo "ALTO: CFBundleShortVersionString $SHORTVER != $UPVER"; exit 1; }
+          # codesign --verify (arriba) pasa en ad-hoc; spctl/Gatekeeper va en el paso de notarizacion (solo con secrets).
+          if [ "${HAS_MAC_SIGN:-false}" != "true" ]; then echo "SIN FIRMA (declarado): sin secrets Developer ID; codesign estricto/spctl pendientes hasta tener certificado."; fi
           mkdir -p dmgroot out
           cp -R "$APP" dmgroot/
           ln -s /Applications dmgroot/Applications
-          hdiutil create -volname "$APP_NAME" -srcfolder dmgroot -ov -format UDZO "out/InteliworksCloud-$IW_VERSION-macos-${{ matrix.sufijo }}.dmg"
+          hdiutil create -volname "$APP_NAME" -srcfolder dmgroot -ov -format UDZO "out/InteliworksCloud-$IW_VERSION-macos-$SUFIJO.dmg"
           ls -la out
 
       - name: Firmar y notarizar .dmg (solo con secrets)
@@ -358,7 +422,7 @@ jobs:
 
   release:
     name: Publicar release
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.windows.result == 'success' }}
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.windows.result == 'success' && inputs.commit_esperado == '' }}
     needs: [windows, macos]
     runs-on: ubuntu-24.04
     permissions:
